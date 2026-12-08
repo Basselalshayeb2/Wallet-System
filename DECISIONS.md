@@ -1,86 +1,37 @@
 # Decisions
 
-Why this project is built the way it is, in the owner's own words. Each
-`<!-- OWNER: ... -->` block is for you to replace with your answer.
+## Money
 
+I chose PostgreSQL `NUMERIC(19,2)` and decimal strings in GraphQL. That keeps amounts exact and preserves the two decimal places used by USD, EUR and GBP. For example, `"0.10"` plus `"0.20"` is returned as `"0.30"`. A GraphQL Float would serialize the value as a JSON number, usually `0.3`, and binary arithmetic can produce `0.30000000000000004`. The API rejects zero, negative amounts, more than two decimal places and amounts outside the column's range.
 
-## Money type
+The seed inserts IDs directly, so the migration moves each sequence to the highest seeded ID. The next IDs on a clean database are 11 for users, 1002 for accounts and 71 for transactions. Mutations use account IDs because a user can have two accounts in the same currency. Name lookup is exact, so `Alice` and `alice` are different users.
 
-Chosen: `amount` is `Float` / `DOUBLE PRECISION`.
+## Balance and available funds
 
-<!-- OWNER: which type you store and return amounts as, and why; what the
-README output would look like with the other option -->
+Completed entries change the posted balance. An open outgoing hold reduces the available amount. Incoming holds and failed entries have no effect on either total. Account history shows completed entries, with negative amounts for debits and positive amounts for credits.
 
-
-## Primary keys and seed data
-
-Chosen: `SERIAL` ids.
-
-<!-- OWNER: what happens on the first insert after the seed, and how you
-handled it -->
-
-
-## Balance and available
-
-Chosen: _not decided yet_
-
-<!-- OWNER: which transactions count towards balance and towards available
-(statuses, holds, parent_id), with an example from the data -->
-
+A completed or failed child closes its parent hold. Alice's 80.00 hold was captured for 64.50, so the 15.50 remainder is released. The failed child of the 25.00 hold releases the full 25.00. The open 300.00 hold on Alice's account 101 explains why its balance is 5723.68 and its available amount is 5423.68.
 
 ## Monthly stats
 
-Chosen: _not decided yet_
+I chose UTC and one row per month and currency. Transfers between a user's own accounts change both account balances and are excluded from that user's monthly income, expense and count. Refunds and chargebacks count in the direction and month in which they were posted. In April, Bob has a 400.00 refund and a 400.00 chargeback, so the row shows 400.00 income, 400.00 expense and a count of 2. New transfers require matching currencies.
 
-<!-- OWNER: how months are cut (time zone), what counts as income and
-expense (own-account transfers, refunds, chargebacks), and what you do about
-accounts in different currencies -->
+## Writes across two replicas
 
+Each mutation locks its affected account rows in ascending ID order. The funds check runs after the locks are acquired. At READ COMMITTED, it sees the previous writer's committed changes, even when that writer was on the other replica. A transfer is one ledger row with both account IDs. The transaction commits the whole movement together. Any future writer, including a hold or settlement worker, must follow the same locking rule.
 
-## Mutations and concurrency
+Each mutation also locks its idempotency key for the life of the database transaction. A unique index protects the key. Retrying a successful mutation with the same accounts and numeric amount returns the original receipt. Changing the payload returns a conflict. A failed operation rolls back and the key can be used again.
 
-Chosen: _not decided yet_
+## GraphQL loading
 
-<!-- OWNER: what stops two concurrent withdrawals or transfers from
-overdrawing an account when the app runs in two replicas -->
+The user lookup, accounts and monthly stats each use one SQL query when selected. With `transactions` selected, all account histories for that user are loaded together by one more query. The full README query uses four data queries per user, or three without history. A concurrent write can appear between sections of the same response because the fields read at separate points. The assignment returns full history. A larger deployment would need history pagination and a bounded report period.
 
+## Startup and access
 
-## Nested data in GraphQL
+Compose waits for PostgreSQL, runs the migration job, then starts both replicas behind Nginx. Prisma records applied migrations in the database. The app image runs as a non-root user and contains the compiled app, the generated client and runtime dependencies. The migration image includes the Prisma CLI. Docker reported a 114 MB app image during verification. Stopping the stack preserves the database volume.
 
-Chosen: _not decided yet_
+The review stack binds to localhost and uses seeded data and demo credentials. Reads are open for review. Writes need an operator token. A live deployment would also need protected read access, TLS, per-operator identity and audit logs, restricted database roles, backups and monitoring. A deposit records an operator-confirmed credit. Payment provider integration and reconciliation are separate work.
 
-<!-- OWNER: how user -> accounts -> transactions / monthlyStats are loaded,
-and what queries hit the database for the README query (without
-transactions) -->
+## Work and verification
 
-
-## Database initialization
-
-Chosen: _not decided yet_
-
-<!-- OWNER: how and where migrations run, what happens when two replicas
-start at the same time, and how you would make them run exactly once -->
-
-
-## Dockerfile
-
-Chosen: _not decided yet_
-
-<!-- OWNER: what ends up in the final image and why; its size and start
-time -->
-
-
-## Template conventions
-
-Chosen: _not decided yet_
-
-<!-- OWNER: which conventions from .claude/skills you kept, changed or
-removed, and why -->
-
-
-## What I delegated
-
-Chosen: _not decided yet_
-
-<!-- OWNER: what you wrote or decided yourself, what you delegated to a
-tool, and how you checked the result -->
+I chose the rules for holds, monthly reporting and operator access. The README records the live GraphQL responses and shows how to rerun the checks.

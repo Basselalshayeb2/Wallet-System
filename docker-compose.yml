@@ -1,32 +1,72 @@
 services:
   db:
-    image: postgres:19
+    image: postgres:17-alpine
     environment:
-      POSTGRES_PASSWORD: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-wallet-demo-db}
     volumes:
-      - db-data:/var/lib/postgresql
+      - db-data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
 
-  app:
-    build: .
+  migration:
+    build:
+      context: .
+      target: migration
     environment:
-      DATABASE_URL: postgresql://postgres:postgres@db:5432/postgres
+      DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:-wallet-demo-db}@db:5432/postgres
     depends_on:
       db:
         condition: service_healthy
 
+  app:
+    image: ${COMPOSE_PROJECT_NAME}-app
+    build:
+      context: .
+      target: runtime
+    scale: 2
+    environment:
+      DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:-wallet-demo-db}@db:5432/postgres
+      WALLET_OPERATOR_TOKEN: ${WALLET_OPERATOR_TOKEN:-wallet-demo-operator}
+    depends_on:
+      migration:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/graphql',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({query:'{ ping }'})}).then(r=>r.json()).then(r=>{if(r.data?.ping!=='pong')process.exit(1)}).catch(()=>process.exit(1))"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+    restart: unless-stopped
+
   nginx:
-    image: nginx:alpine
+    image: nginx:1.28-alpine
     volumes:
       - ./nginx.conf:/etc/nginx/nginx.conf:ro
     ports:
-      - "3000:80"
+      - "127.0.0.1:${WALLET_PORT:-3000}:80"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "--header", "Accept: text/html", "http://127.0.0.1/graphql"]
+      interval: 2s
+      timeout: 3s
+      retries: 10
     depends_on:
-      - app
+      app:
+        condition: service_healthy
+
+  review:
+    profiles: [review]
+    image: ${COMPOSE_PROJECT_NAME}-app
+    pull_policy: never
+    command: ["node", "/app/checks/review.mjs"]
+    environment:
+      WALLET_OPERATOR_TOKEN: ${WALLET_OPERATOR_TOKEN:-wallet-demo-operator}
+    volumes:
+      - ./scripts:/app/checks:ro
+    depends_on:
+      nginx:
+        condition: service_healthy
 
 volumes:
   db-data:
